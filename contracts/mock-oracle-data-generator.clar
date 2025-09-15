@@ -7,6 +7,9 @@
 (define-constant ERR_PRICE_TOO_OLD (err u105))
 (define-constant ERR_SOURCE_NOT_FOUND (err u106))
 (define-constant ERR_INVALID_WEIGHT (err u107))
+(define-constant ERR_CIRCUIT_BREAKER_ACTIVE (err u108))
+(define-constant ERR_INVALID_THRESHOLD (err u109))
+(define-constant ERR_PRICE_DEVIATION_EXCEEDED (err u110))
 
 (define-data-var contract-admin principal CONTRACT_OWNER)
 (define-data-var price-staleness-threshold uint u3600)
@@ -56,6 +59,28 @@
     name: (string-ascii 50),
     active: bool,
     total-weight: uint
+  }
+)
+
+(define-map circuit-breakers
+  { asset-id: (string-ascii 10) }
+  {
+    max-deviation-percent: uint,
+    cooldown-period: uint,
+    triggered-at: uint,
+    active: bool,
+    trigger-count: uint
+  }
+)
+
+(define-map circuit-breaker-events
+  { asset-id: (string-ascii 10), event-id: uint }
+  {
+    old-price: uint,
+    new-price: uint,
+    deviation-percent: uint,
+    triggered-at: uint,
+    resolved-at: uint
   }
 )
 
@@ -160,6 +185,36 @@
                (ok (/ total-weighted-price total-weight))
                ERR_ASSET_NOT_FOUND))))
 
+(define-read-only (get-circuit-breaker (asset-id (string-ascii 10)))
+  (map-get? circuit-breakers { asset-id: asset-id })
+)
+
+(define-read-only (is-circuit-breaker-active (asset-id (string-ascii 10)))
+  (match (map-get? circuit-breakers { asset-id: asset-id })
+    breaker-info
+    (and 
+      (get active breaker-info)
+      (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+            (triggered-time (get triggered-at breaker-info))
+            (cooldown (get cooldown-period breaker-info)))
+        (< current-time (+ triggered-time cooldown))))
+    false)
+)
+
+(define-read-only (calculate-price-deviation (old-price uint) (new-price uint))
+  (if (is-eq old-price u0)
+    u0
+    (let ((diff (if (> new-price old-price) 
+                   (- new-price old-price) 
+                   (- old-price new-price)))
+          (percentage (/ (* diff u100) old-price)))
+      percentage))
+)
+
+(define-read-only (get-circuit-breaker-event (asset-id (string-ascii 10)) (event-id uint))
+  (map-get? circuit-breaker-events { asset-id: asset-id, event-id: event-id })
+)
+
 (define-public (set-contract-admin (new-admin principal))
   (begin
     (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
@@ -233,6 +288,8 @@
       )
       (asserts! (> new-price u0) ERR_INVALID_PRICE)
       (asserts! (validate-price-range asset-id new-price) ERR_INVALID_PRICE)
+      (asserts! (not (is-circuit-breaker-active asset-id)) ERR_CIRCUIT_BREAKER_ACTIVE)
+      (try! (validate-price-change asset-id new-price))
       
       (match (map-get? asset-prices { asset-id: asset-id })
         existing-data
@@ -378,6 +435,7 @@
       )
       (asserts! (> price u0) ERR_INVALID_PRICE)
       (asserts! (validate-price-range asset-id price) ERR_INVALID_PRICE)
+      (asserts! (not (is-circuit-breaker-active asset-id)) ERR_CIRCUIT_BREAKER_ACTIVE)
       
       (match (map-get? source-registry source-id)
         source-info
@@ -422,6 +480,106 @@
         (ok true))
       ERR_SOURCE_NOT_FOUND)
   )
+)
+
+(define-public (configure-circuit-breaker (asset-id (string-ascii 10)) (max-deviation-percent uint) (cooldown-period uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+    (asserts! (> max-deviation-percent u0) ERR_INVALID_THRESHOLD)
+    (asserts! (>= max-deviation-percent u1) ERR_INVALID_THRESHOLD)
+    (asserts! (<= max-deviation-percent u100) ERR_INVALID_THRESHOLD)
+    (asserts! (> cooldown-period u0) ERR_INVALID_THRESHOLD)
+    
+    (map-set circuit-breakers
+      { asset-id: asset-id }
+      {
+        max-deviation-percent: max-deviation-percent,
+        cooldown-period: cooldown-period,
+        triggered-at: u0,
+        active: false,
+        trigger-count: u0
+      })
+    (ok true)
+  )
+)
+
+(define-public (trigger-circuit-breaker (asset-id (string-ascii 10)) (old-price uint) (new-price uint) (event-id uint))
+  (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        (deviation (calculate-price-deviation old-price new-price)))
+    (begin
+      (asserts! 
+        (or 
+          (is-eq tx-sender (var-get contract-admin))
+          (is-authorized-updater tx-sender)
+        ) 
+        ERR_UNAUTHORIZED
+      )
+      
+      (match (map-get? circuit-breakers { asset-id: asset-id })
+        breaker-info
+        (begin
+          (map-set circuit-breakers
+            { asset-id: asset-id }
+            (merge breaker-info 
+              { 
+                active: true, 
+                triggered-at: current-time,
+                trigger-count: (+ (get trigger-count breaker-info) u1)
+              }))
+          
+          (map-set circuit-breaker-events
+            { asset-id: asset-id, event-id: event-id }
+            {
+              old-price: old-price,
+              new-price: new-price,
+              deviation-percent: deviation,
+              triggered-at: current-time,
+              resolved-at: u0
+            })
+          (ok true))
+        ERR_ASSET_NOT_FOUND)
+    ))
+)
+
+(define-public (resolve-circuit-breaker (asset-id (string-ascii 10)) (event-id uint))
+  (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+    (begin
+      (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+      
+      (match (map-get? circuit-breakers { asset-id: asset-id })
+        breaker-info
+        (begin
+          (map-set circuit-breakers
+            { asset-id: asset-id }
+            (merge breaker-info { active: false }))
+          
+          (match (map-get? circuit-breaker-events { asset-id: asset-id, event-id: event-id })
+            event-info
+            (begin
+              (map-set circuit-breaker-events
+                { asset-id: asset-id, event-id: event-id }
+                (merge event-info { resolved-at: current-time }))
+              (ok true))
+            (ok true)))
+        ERR_ASSET_NOT_FOUND)
+    ))
+)
+
+(define-private (validate-price-change (asset-id (string-ascii 10)) (new-price uint))
+  (match (map-get? asset-prices { asset-id: asset-id })
+    current-data
+    (let ((old-price (get price current-data)))
+      (match (map-get? circuit-breakers { asset-id: asset-id })
+        breaker-config
+        (let ((deviation (calculate-price-deviation old-price new-price))
+              (max-allowed (get max-deviation-percent breaker-config)))
+          (if (and (> deviation max-allowed) (not (is-circuit-breaker-active asset-id)))
+            (begin
+              (unwrap-panic (trigger-circuit-breaker asset-id old-price new-price (get trigger-count breaker-config)))
+              ERR_PRICE_DEVIATION_EXCEEDED)
+            (ok true)))
+        (ok true)))
+    (ok true))
 )
 
 ;; Initialize contract owner as authorized updater
@@ -486,5 +644,27 @@
     name: "Backup API Feed",
     active: true,
     total-weight: u20
+  }
+)
+
+(map-set circuit-breakers
+  { asset-id: "STX" }
+  {
+    max-deviation-percent: u15,
+    cooldown-period: u1800,
+    triggered-at: u0,
+    active: false,
+    trigger-count: u0
+  }
+)
+
+(map-set circuit-breakers
+  { asset-id: "BTC" }
+  {
+    max-deviation-percent: u10,
+    cooldown-period: u3600,
+    triggered-at: u0,
+    active: false,
+    trigger-count: u0
   }
 )
