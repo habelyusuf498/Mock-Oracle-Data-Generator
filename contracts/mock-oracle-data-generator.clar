@@ -10,6 +10,8 @@
 (define-constant ERR_CIRCUIT_BREAKER_ACTIVE (err u108))
 (define-constant ERR_INVALID_THRESHOLD (err u109))
 (define-constant ERR_PRICE_DEVIATION_EXCEEDED (err u110))
+(define-constant ERR_INSUFFICIENT_OBSERVATIONS (err u111))
+(define-constant ERR_INVALID_WINDOW (err u112))
 
 (define-data-var contract-admin principal CONTRACT_OWNER)
 (define-data-var price-staleness-threshold uint u3600)
@@ -82,6 +84,29 @@
     triggered-at: uint,
     resolved-at: uint
   }
+)
+
+(define-map price-observations
+  { asset-id: (string-ascii 10), observation-index: uint }
+  {
+    price: uint,
+    timestamp: uint,
+    cumulative-price: uint
+  }
+)
+
+(define-map twap-configs
+  { asset-id: (string-ascii 10) }
+  {
+    observation-count: uint,
+    current-index: uint,
+    initialized: bool
+  }
+)
+
+(define-map twap-windows
+  (string-ascii 10)
+  uint
 )
 
 (define-read-only (get-contract-admin)
@@ -215,6 +240,67 @@
   (map-get? circuit-breaker-events { asset-id: asset-id, event-id: event-id })
 )
 
+(define-read-only (get-twap-config (asset-id (string-ascii 10)))
+  (map-get? twap-configs { asset-id: asset-id })
+)
+
+(define-read-only (get-observation (asset-id (string-ascii 10)) (index uint))
+  (map-get? price-observations { asset-id: asset-id, observation-index: index })
+)
+
+(define-read-only (get-twap-window (window-name (string-ascii 10)))
+  (map-get? twap-windows window-name)
+)
+
+(define-read-only (calculate-twap (asset-id (string-ascii 10)) (window-seconds uint))
+  (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+    (match (map-get? twap-configs { asset-id: asset-id })
+      config
+      (let ((observation-count (get observation-count config))
+            (current-index (get current-index config)))
+        (if (< observation-count u2)
+          ERR_INSUFFICIENT_OBSERVATIONS
+          (let ((target-time (- current-time window-seconds)))
+            (match (find-observation-before asset-id target-time current-index observation-count)
+              old-obs
+              (match (map-get? price-observations { asset-id: asset-id, observation-index: current-index })
+                new-obs
+                (let ((time-elapsed (- (get timestamp new-obs) (get timestamp old-obs)))
+                      (cumulative-diff (- (get cumulative-price new-obs) (get cumulative-price old-obs))))
+                  (if (> time-elapsed u0)
+                    (ok (/ cumulative-diff time-elapsed))
+                    ERR_INSUFFICIENT_OBSERVATIONS))
+                ERR_INSUFFICIENT_OBSERVATIONS)
+              ERR_INSUFFICIENT_OBSERVATIONS))))
+      ERR_ASSET_NOT_FOUND))
+)
+
+(define-read-only (get-multiple-twaps (asset-id (string-ascii 10)))
+  (ok {
+    twap-1h: (ok-unwrap (calculate-twap asset-id u3600)),
+    twap-4h: (ok-unwrap (calculate-twap asset-id u14400)),
+    twap-24h: (ok-unwrap (calculate-twap asset-id u86400))
+  })
+)
+
+(define-private (ok-unwrap (result (response uint uint)))
+  (match result
+    success success
+    error u0)
+)
+
+(define-private (find-observation-before (asset-id (string-ascii 10)) (target-time uint) (current-index uint) (max-count uint))
+  (if (< current-index u1)
+    none
+    (let ((prev-index (- current-index u1)))
+      (match (map-get? price-observations { asset-id: asset-id, observation-index: prev-index })
+        obs
+        (if (<= (get timestamp obs) target-time)
+          (some obs)
+          none)
+        none)))
+)
+
 (define-public (set-contract-admin (new-admin principal))
   (begin
     (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
@@ -311,6 +397,7 @@
               active: (get active existing-data)
             }
           )
+          (unwrap-panic (update-twap-on-price-change asset-id new-price))
           (ok true)
         )
         ERR_ASSET_NOT_FOUND
@@ -582,6 +669,81 @@
     (ok true))
 )
 
+(define-public (initialize-twap (asset-id (string-ascii 10)) (max-observations uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+    (asserts! (> max-observations u1) ERR_INVALID_WINDOW)
+    (map-set twap-configs
+      { asset-id: asset-id }
+      {
+        observation-count: u0,
+        current-index: u0,
+        initialized: true
+      })
+    (ok true)
+  )
+)
+
+(define-public (record-observation (asset-id (string-ascii 10)) (price uint))
+  (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+    (begin
+      (asserts! 
+        (or 
+          (is-eq tx-sender (var-get contract-admin))
+          (is-authorized-updater tx-sender)
+        ) 
+        ERR_UNAUTHORIZED
+      )
+      (match (map-get? twap-configs { asset-id: asset-id })
+        config
+        (let ((current-index (get current-index config))
+              (observation-count (get observation-count config))
+              (prev-cumulative (if (> observation-count u0)
+                                 (get cumulative-price (default-to { price: u0, timestamp: u0, cumulative-price: u0 }
+                                   (map-get? price-observations { asset-id: asset-id, observation-index: current-index })))
+                                 u0))
+              (new-cumulative (+ prev-cumulative price))
+              (new-index (+ current-index u1)))
+          (begin
+            (map-set price-observations
+              { asset-id: asset-id, observation-index: new-index }
+              {
+                price: price,
+                timestamp: current-time,
+                cumulative-price: new-cumulative
+              })
+            (map-set twap-configs
+              { asset-id: asset-id }
+              {
+                observation-count: (+ observation-count u1),
+                current-index: new-index,
+                initialized: true
+              })
+            (ok true)))
+        ERR_ASSET_NOT_FOUND)
+    ))
+)
+
+(define-public (configure-twap-window (window-name (string-ascii 10)) (window-seconds uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-admin)) ERR_UNAUTHORIZED)
+    (asserts! (> window-seconds u0) ERR_INVALID_WINDOW)
+    (map-set twap-windows window-name window-seconds)
+    (ok true)
+  )
+)
+
+(define-private (update-twap-on-price-change (asset-id (string-ascii 10)) (new-price uint))
+  (match (map-get? twap-configs { asset-id: asset-id })
+    config
+    (if (get initialized config)
+      (begin
+        (unwrap-panic (record-observation asset-id new-price))
+        (ok true))
+      (ok true))
+    (ok true))
+)
+
 ;; Initialize contract owner as authorized updater
 (map-set authorized-updaters CONTRACT_OWNER true)
 
@@ -668,3 +830,26 @@
     trigger-count: u0
   }
 )
+
+(map-set twap-configs
+  { asset-id: "STX" }
+  {
+    observation-count: u0,
+    current-index: u0,
+    initialized: true
+  }
+)
+
+(map-set twap-configs
+  { asset-id: "BTC" }
+  {
+    observation-count: u0,
+    current-index: u0,
+    initialized: true
+  }
+)
+
+(map-set twap-windows "1h" u3600)
+(map-set twap-windows "4h" u14400)
+(map-set twap-windows "24h" u86400)
+(map-set twap-windows "7d" u604800)
