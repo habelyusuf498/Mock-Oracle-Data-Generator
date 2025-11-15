@@ -283,6 +283,33 @@
   })
 )
 
+(define-read-only (get-asset-snapshot (asset-id (string-ascii 10)))
+  (match (map-get? asset-prices { asset-id: asset-id })
+    price-data
+    (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+          (price-time (get timestamp price-data))
+          (fresh (< (- current-time price-time) (var-get price-staleness-threshold)))
+          (weighted (ok-unwrap (calculate-weighted-price asset-id)))
+          (cb-active (is-circuit-breaker-active asset-id))
+          (twap1 (ok-unwrap (calculate-twap asset-id u3600)))
+          (twap4 (ok-unwrap (calculate-twap asset-id u14400)))
+          (twap24 (ok-unwrap (calculate-twap asset-id u86400))))
+      (ok {
+        price: (get price price-data),
+        decimals: (get decimals price-data),
+        active: (get active price-data),
+        timestamp: price-time,
+        fresh: fresh,
+        weighted-price: weighted,
+        circuit-active: cb-active,
+        twap-1h: twap1,
+        twap-4h: twap4,
+        twap-24h: twap24,
+        staleness-threshold: (var-get price-staleness-threshold)
+      }))
+    ERR_ASSET_NOT_FOUND)
+)
+
 (define-private (ok-unwrap (result (response uint uint)))
   (match result
     success success
