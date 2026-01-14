@@ -12,6 +12,7 @@
 (define-constant ERR_PRICE_DEVIATION_EXCEEDED (err u110))
 (define-constant ERR_INSUFFICIENT_OBSERVATIONS (err u111))
 (define-constant ERR_INVALID_WINDOW (err u112))
+(define-constant ERR_INSUFFICIENT_HISTORY (err u113))
 
 (define-data-var contract-admin principal CONTRACT_OWNER)
 (define-data-var price-staleness-threshold uint u3600)
@@ -769,6 +770,41 @@
         (ok true))
       (ok true))
     (ok true))
+)
+
+(define-read-only (get-price-velocity (asset-id (string-ascii 10)))
+  (match (map-get? twap-configs { asset-id: asset-id })
+    config
+    (let ((current-index (get current-index config)))
+      (if (< current-index u1)
+        ERR_INSUFFICIENT_HISTORY
+        (let ((curr-obs (unwrap! (map-get? price-observations { asset-id: asset-id, observation-index: current-index }) ERR_INSUFFICIENT_HISTORY))
+              (prev-obs (unwrap! (map-get? price-observations { asset-id: asset-id, observation-index: (- current-index u1) }) ERR_INSUFFICIENT_HISTORY)))
+          (let ((curr-price (get price curr-obs))
+                (prev-price (get price prev-obs))
+                (time-diff (- (get timestamp curr-obs) (get timestamp prev-obs))))
+            (if (is-eq time-diff u0)
+              (ok { velocity: u0, direction: "FLAT" })
+              (if (> curr-price prev-price)
+                (ok { 
+                  velocity: (/ (* (- curr-price prev-price) u10000) time-diff), 
+                  direction: "UP" 
+                })
+                (if (< curr-price prev-price)
+                  (ok { 
+                    velocity: (/ (* (- prev-price curr-price) u10000) time-diff), 
+                    direction: "DOWN" 
+                  })
+                  (ok { velocity: u0, direction: "FLAT" })
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+    ERR_ASSET_NOT_FOUND
+  )
 )
 
 ;; Initialize contract owner as authorized updater
